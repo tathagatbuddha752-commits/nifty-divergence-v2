@@ -2,8 +2,8 @@
 """
 NIFTY DIVERGENCE SCANNER
 Kotak Neo SDK v3
-Automatic expiry + nearest 1-ITM CE/PE
-Live premium monitoring
+Automatic nearest expiry + nearest 1-ITM CE/PE
+2-minute live premium divergence
 Alert only - NEVER places orders
 """
 
@@ -12,7 +12,8 @@ import json
 import os
 import time
 import logging
-from datetime import date
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from collections import deque
 from contextlib import asynccontextmanager
 
@@ -27,14 +28,18 @@ logger = logging.getLogger("nifty-scanner")
 
 # ---------------- CONFIGURATION ----------------
 
-WINDOW_SECONDS = 60
+WINDOW_SECONDS = 120
 SELECTION_INTERVAL = 300
 ALERT_COOLDOWN = 180
+RECONNECT_DELAY = 5
+
+SPOT_THRESHOLD = 0.08
+PREMIUM_THRESHOLD = 0.50
 
 HISTORY = {
-    "spot": deque(maxlen=2000),
-    "ce": deque(maxlen=2000),
-    "pe": deque(maxlen=2000),
+    "spot": deque(maxlen=4000),
+    "ce": deque(maxlen=4000),
+    "pe": deque(maxlen=4000),
 }
 
 CLIENTS = set()
@@ -62,8 +67,9 @@ LATEST = {
 def value(obj, *names):
     if isinstance(obj, dict):
         for name in names:
-            if obj.get(name) is not None:
-                return obj[name]
+            result = obj.get(name)
+            if result is not None:
+                return result
 
     for name in names:
         try:
@@ -77,7 +83,7 @@ def value(obj, *names):
 
 
 def add_tick(key, price, now=None):
-    now = now or time.time()
+    now = time.time() if now is None else now
 
     try:
         price = float(price)
@@ -90,21 +96,22 @@ def add_tick(key, price, now=None):
 def move_over_window(key, now):
     q = HISTORY[key]
 
-    if len(q) < 3:
+    if len(q) < 2:
         return None
 
-    old = next(
-        (price for timestamp, price in q
-         if now - timestamp >= WINDOW_SECONDS),
-        None
-    )
+    old_price = None
 
-    if old is None or old <= 0:
+    for timestamp, price in q:
+        if now - timestamp >= WINDOW_SECONDS:
+            old_price = price
+            break
+
+    if old_price is None or old_price <= 0:
         return None
 
-    current = q[-1][1]
+    current_price = q[-1][1]
 
-    return ((current / old) - 1) * 100
+    return ((current_price / old_price) - 1) * 100
 
 
 # ---------------- SIGNAL ENGINE ----------------
@@ -112,7 +119,7 @@ def move_over_window(key, now):
 def evaluate(now=None):
     global LAST_SIGNAL_AT
 
-    now = now or time.time()
+    now = time.time() if now is None else now
 
     spot_move = move_over_window("spot", now)
     ce_move = move_over_window("ce", now)
@@ -129,58 +136,64 @@ def evaluate(now=None):
         "expiry": CURRENT_EXPIRY,
         "ceSymbol": CE_SYMBOL,
         "peSymbol": PE_SYMBOL,
+        "ceStrike": CE_STRIKE,
+        "peStrike": PE_STRIKE,
 
         "spotChange": (
-            f"{spot_move:+.2f}% / 1m"
+            f"{spot_move:+.2f}% / 2m"
             if spot_move is not None else "Collecting"
         ),
 
         "ceMove": (
-            f"{ce_move:+.2f}% / 1m"
+            f"{ce_move:+.2f}% / 2m"
             if ce_move is not None else "Collecting"
         ),
 
         "peMove": (
-            f"{pe_move:+.2f}% / 1m"
+            f"{pe_move:+.2f}% / 2m"
             if pe_move is not None else "Collecting"
         ),
 
         "signal": "NONE",
-        "reason": "No confirmed divergence",
+        "reason": "Waiting for divergence",
         "status": "LIVE",
     }
 
-    if None in (spot_move, ce_move, pe_move):
-        return result
+    # BULLISH:
+    # Nifty spot falling + CE premium rising.
 
-    # Bullish: spot falling, CE premium rising.
     if (
-        spot_move <= -0.08
-        and ce_move >= 0.50
-        and pe_move <= 0.15
+        spot_move is not None
+        and ce_move is not None
+        and spot_move <= -SPOT_THRESHOLD
+        and ce_move >= PREMIUM_THRESHOLD
     ):
         result["signal"] = "BULLISH"
         result["reason"] = (
-            "Spot falling while 1-ITM CE premium strengthens"
+            "Nifty spot falling while 1-ITM CE premium rising"
         )
 
-    # Bearish: spot rising, PE premium rising.
+    # BEARISH:
+    # Nifty spot rising + PE premium rising.
+
     elif (
-        spot_move >= 0.08
-        and pe_move >= 0.50
-        and ce_move <= 0.15
+        spot_move is not None
+        and pe_move is not None
+        and spot_move >= SPOT_THRESHOLD
+        and pe_move >= PREMIUM_THRESHOLD
     ):
         result["signal"] = "BEARISH"
         result["reason"] = (
-            "Spot rising while 1-ITM PE premium strengthens"
+            "Nifty spot rising while 1-ITM PE premium rising"
         )
+
+    # Alert cooldown
 
     if result["signal"] != "NONE":
 
         if now - LAST_SIGNAL_AT < ALERT_COOLDOWN:
             result["signal"] = "NONE"
             result["reason"] = "Alert cooldown active"
-
         else:
             LAST_SIGNAL_AT = now
 
@@ -220,16 +233,22 @@ def get_expiry(client):
         expiries = value(data, "expiries")
 
     if not expiries:
-        raise RuntimeError("Kotak returned no Nifty expiries")
+        raise RuntimeError(
+            f"No Nifty expiries returned: {str(response)[:300]}"
+        )
 
-    today = date.today()
+    today = datetime.now(
+        ZoneInfo("Asia/Kolkata")
+    ).date()
 
     valid = []
 
     for item in expiries:
         try:
             expiry = str(item)[:10]
-            parsed = date.fromisoformat(expiry)
+            parsed = datetime.strptime(
+                expiry, "%Y-%m-%d"
+            ).date()
 
             if parsed >= today:
                 valid.append(expiry)
@@ -265,6 +284,8 @@ def select_itm_contracts(client, spot):
     call_candidates = []
     put_candidates = []
 
+    # CE: nearest strike BELOW spot = ITM
+
     for item in calls:
 
         instrument = value(item, "instrument") or {}
@@ -273,11 +294,15 @@ def select_itm_contracts(client, spot):
             instrument,
             "strikePrice",
             "strike_price",
-            "strike"
+            "strike",
         )
 
         symbol = value(instrument, "symbol")
-        neo_symbol = value(instrument, "neoSymbol", "neo_symbol")
+        neo_symbol = value(
+            instrument,
+            "neoSymbol",
+            "neo_symbol",
+        )
 
         try:
             strike = float(strike)
@@ -290,6 +315,8 @@ def select_itm_contracts(client, spot):
         except (TypeError, ValueError):
             continue
 
+    # PE: nearest strike ABOVE spot = ITM
+
     for item in puts:
 
         instrument = value(item, "instrument") or {}
@@ -298,11 +325,15 @@ def select_itm_contracts(client, spot):
             instrument,
             "strikePrice",
             "strike_price",
-            "strike"
+            "strike",
         )
 
         symbol = value(instrument, "symbol")
-        neo_symbol = value(instrument, "neoSymbol", "neo_symbol")
+        neo_symbol = value(
+            instrument,
+            "neoSymbol",
+            "neo_symbol",
+        )
 
         try:
             strike = float(strike)
@@ -321,11 +352,17 @@ def select_itm_contracts(client, spot):
     ce = max(call_candidates, key=lambda x: x[0])
     pe = min(put_candidates, key=lambda x: x[0])
 
+    ce_parts = str(ce[2]).split("|")
+    pe_parts = str(pe[2]).split("|")
+
+    if len(ce_parts) != 2 or len(pe_parts) != 2:
+        raise RuntimeError("Invalid Kotak Neo option token format")
+
     return {
         "expiry": expiry,
 
-        "ce_token": str(ce[2]).split("|")[-1],
-        "pe_token": str(pe[2]).split("|")[-1],
+        "ce_token": ce_parts[-1],
+        "pe_token": pe_parts[-1],
 
         "ce_symbol": ce[1],
         "pe_symbol": pe[1],
@@ -361,217 +398,253 @@ async def kotak_feed_loop():
     if missing:
         LATEST.update(
             status="NOT_CONFIGURED",
-            message="Missing environment variables: " + ", ".join(missing)
+            signal="NONE",
+            message="Missing environment variables: "
+                    + ", ".join(missing),
         )
         await broadcast(LATEST)
         return
 
-    try:
+    while True:
 
-        from neo_api_client import NeoAPI
-        from neo_api_client.websocket.feed import (
-            WsToken,
-            SFeedIndex,
-        )
+        try:
+            from neo_api_client import NeoAPI
+            from neo_api_client.websocket.feed import (
+                WsToken,
+                SFeedIndex,
+            )
 
-        client = NeoAPI(
-            consumer_key=os.environ["NEO_CONSUMER_KEY"],
-            environment="prod",
-        )
+            client = NeoAPI(
+                consumer_key=os.environ["NEO_CONSUMER_KEY"],
+                environment="prod",
+            )
 
-        client.totp_login(
-            mobile_number=os.environ["NEO_MOBILE_NUMBER"],
-            ucc=os.environ["NEO_UCC"],
-            totp=os.environ["NEO_TOTP"],
-        )
+            client.totp_login(
+                mobile_number=os.environ["NEO_MOBILE_NUMBER"],
+                ucc=os.environ["NEO_UCC"],
+                totp=os.environ["NEO_TOTP"],
+            )
 
-        client.totp_validate(
-            mpin=os.environ["NEO_MPIN"]
-        )
+            client.totp_validate(
+                mpin=os.environ["NEO_MPIN"]
+            )
 
-        async with client.create_websocket() as ws:
+            async with client.create_websocket() as ws:
 
-            await ws.subscribe_index([
-                WsToken("nse_cm", "Nifty 50")
-            ])
+                await ws.subscribe_index([
+                    WsToken("nse_cm", "Nifty 50")
+                ])
+
+                LATEST.update(
+                    status="CONNECTED",
+                    signal="NONE",
+                    message="Kotak connected. Waiting for Nifty ticks",
+                )
+
+                await broadcast(LATEST)
+
+                async for msg in ws:
+
+                    now = time.time()
+
+                    token = str(
+                        value(
+                            msg,
+                            "instrument_token",
+                            "token",
+                            "tk",
+                        ) or ""
+                    )
+
+                    symbol = str(
+                        value(
+                            msg,
+                            "trading_symbol",
+                            "symbol",
+                            "name",
+                        ) or ""
+                    ).upper()
+
+                    ltp = value(
+                        msg,
+                        "last_traded_price",
+                        "ltp",
+                        "last_price",
+                        "price",
+                    )
+
+                    if ltp is None:
+                        continue
+
+                    try:
+                        ltp = float(ltp)
+                    except (ValueError, TypeError):
+                        continue
+
+                    if ltp <= 0:
+                        continue
+
+                    is_index = isinstance(msg, SFeedIndex)
+
+                    if not is_index:
+                        is_index = (
+                            "NIFTY" in symbol
+                            and "CE" not in symbol
+                            and "PE" not in symbol
+                        )
+
+                    # -------- SPOT PRICE --------
+
+                    if is_index:
+
+                        add_tick("spot", ltp, now)
+
+                        needs_selection = (
+                            LAST_SELECTION_AT == 0
+                            or now - LAST_SELECTION_AT
+                            >= SELECTION_INTERVAL
+                            or (
+                                CE_STRIKE is not None
+                                and ltp <= CE_STRIKE
+                            )
+                            or (
+                                PE_STRIKE is not None
+                                and ltp >= PE_STRIKE
+                            )
+                        )
+
+                        if needs_selection:
+
+                            # Avoid repeated API calls if selection fails.
+                            LAST_SELECTION_AT = now
+
+                            try:
+                                selected = await asyncio.to_thread(
+                                    select_itm_contracts,
+                                    client,
+                                    ltp,
+                                )
+
+                                new_ce = selected["ce_token"]
+                                new_pe = selected["pe_token"]
+
+                                changed = (
+                                    new_ce != CE_TOKEN
+                                    or new_pe != PE_TOKEN
+                                    or selected["expiry"]
+                                    != CURRENT_EXPIRY
+                                )
+
+                                if changed:
+
+                                    old_tokens = []
+
+                                    if CE_TOKEN:
+                                        old_tokens.append(
+                                            WsToken("nse_fo", CE_TOKEN)
+                                        )
+
+                                    if PE_TOKEN:
+                                        old_tokens.append(
+                                            WsToken("nse_fo", PE_TOKEN)
+                                        )
+
+                                    if old_tokens:
+                                        await ws.unsubscribe_scrips(
+                                            old_tokens
+                                        )
+
+                                    await ws.subscribe_scrips([
+                                        WsToken("nse_fo", new_ce),
+                                        WsToken("nse_fo", new_pe),
+                                    ])
+
+                                    CE_TOKEN = new_ce
+                                    PE_TOKEN = new_pe
+
+                                    CE_SYMBOL = selected["ce_symbol"]
+                                    PE_SYMBOL = selected["pe_symbol"]
+
+                                    CE_STRIKE = selected["ce_strike"]
+                                    PE_STRIKE = selected["pe_strike"]
+
+                                    CURRENT_EXPIRY = selected["expiry"]
+
+                                    # Fresh premium history for new contracts.
+                                    HISTORY["ce"].clear()
+                                    HISTORY["pe"].clear()
+
+                                LATEST.update(
+                                    status="LIVE",
+                                    message=(
+                                        "CE/PE contracts updated"
+                                        if changed
+                                        else "CE/PE selection verified"
+                                    ),
+                                    expiry=CURRENT_EXPIRY,
+                                    ceSymbol=CE_SYMBOL,
+                                    peSymbol=PE_SYMBOL,
+                                    ceStrike=CE_STRIKE,
+                                    peStrike=PE_STRIKE,
+                                )
+
+                                await broadcast(LATEST)
+
+                            except Exception as selection_error:
+                                logger.exception(
+                                    "Contract selection failed"
+                                )
+
+                                LATEST.update(
+                                    status="SELECTION_ERROR",
+                                    signal="NONE",
+                                    message=(
+                                        "Contract selection error: "
+                                        + str(selection_error)[:200]
+                                    ),
+                                )
+
+                                await broadcast(LATEST)
+
+                    # -------- CE PREMIUM --------
+
+                    elif CE_TOKEN and token == CE_TOKEN:
+                        add_tick("ce", ltp, now)
+
+                    # -------- PE PREMIUM --------
+
+                    elif PE_TOKEN and token == PE_TOKEN:
+                        add_tick("pe", ltp, now)
+
+                    # -------- SIGNAL EVALUATION --------
+
+                    data = evaluate(now)
+
+                    LATEST.update(data)
+
+                    await broadcast(data)
+
+                # Feed loop ended unexpectedly.
+                raise RuntimeError("Kotak WebSocket feed disconnected")
+
+        except asyncio.CancelledError:
+            raise
+
+        except Exception as exc:
+
+            logger.exception("Kotak feed failed")
 
             LATEST.update(
-                status="CONNECTED",
-                message="Connected. Waiting for Nifty spot ticks"
+                status="FEED_ERROR",
+                signal="NONE",
+                message=(
+                    f"{type(exc).__name__}: {str(exc)[:200]}"
+                ),
             )
 
             await broadcast(LATEST)
 
-            async for msg in ws:
-
-                now = time.time()
-
-                token = str(
-                    value(
-                        msg,
-                        "instrument_token",
-                        "token",
-                        "tk"
-                    ) or ""
-                )
-
-                symbol = str(
-                    value(
-                        msg,
-                        "trading_symbol",
-                        "symbol",
-                        "name"
-                    ) or ""
-                ).upper()
-
-                ltp = value(
-                    msg,
-                    "last_traded_price",
-                    "ltp",
-                    "last_price",
-                    "price",
-                )
-
-                if ltp is None:
-                    continue
-
-                try:
-                    ltp = float(ltp)
-                except (ValueError, TypeError):
-                    continue
-
-                if ltp <= 0:
-                    continue
-
-                is_index = (
-                    isinstance(msg, SFeedIndex)
-                    or (
-                        "NIFTY" in symbol
-                        and "CE" not in symbol
-                        and "PE" not in symbol
-                    )
-                )
-
-                # -------- SPOT PRICE --------
-
-                if is_index:
-
-                    add_tick("spot", ltp, now)
-
-                    needs_selection = (
-                        LAST_SELECTION_AT == 0
-                        or now - LAST_SELECTION_AT >= SELECTION_INTERVAL
-                        or (
-                            CE_STRIKE is not None
-                            and ltp <= CE_STRIKE
-                        )
-                        or (
-                            PE_STRIKE is not None
-                            and ltp >= PE_STRIKE
-                        )
-                    )
-
-                    if needs_selection:
-
-                        selected = await asyncio.to_thread(
-                            select_itm_contracts,
-                            client,
-                            ltp,
-                        )
-
-                        new_ce = selected["ce_token"]
-                        new_pe = selected["pe_token"]
-
-                        changed = (
-                            new_ce != CE_TOKEN
-                            or new_pe != PE_TOKEN
-                            or selected["expiry"] != CURRENT_EXPIRY
-                        )
-
-                        if changed:
-
-                            old_tokens = []
-
-                            if CE_TOKEN:
-                                old_tokens.append(
-                                    WsToken("nse_fo", CE_TOKEN)
-                                )
-
-                            if PE_TOKEN:
-                                old_tokens.append(
-                                    WsToken("nse_fo", PE_TOKEN)
-                                )
-
-                            if old_tokens:
-                                await ws.unsubscribe_scrips(old_tokens)
-
-                            await ws.subscribe_scrips([
-                                WsToken("nse_fo", new_ce),
-                                WsToken("nse_fo", new_pe),
-                            ])
-
-                            CE_TOKEN = new_ce
-                            PE_TOKEN = new_pe
-
-                            CE_SYMBOL = selected["ce_symbol"]
-                            PE_SYMBOL = selected["pe_symbol"]
-
-                            CE_STRIKE = selected["ce_strike"]
-                            PE_STRIKE = selected["pe_strike"]
-
-                            CURRENT_EXPIRY = selected["expiry"]
-
-                            # New contracts need fresh premium history.
-                            HISTORY["ce"].clear()
-                            HISTORY["pe"].clear()
-
-                        LAST_SELECTION_AT = now
-
-                        LATEST.update(
-                            status="LIVE",
-                            message=(
-                                "CE/PE contracts updated"
-                                if changed
-                                else "CE/PE selection verified; unchanged"
-                            ),
-                            expiry=CURRENT_EXPIRY,
-                            ceSymbol=CE_SYMBOL,
-                            peSymbol=PE_SYMBOL,
-                        )
-
-                        await broadcast(LATEST)
-
-                # -------- CE PREMIUM --------
-
-                elif CE_TOKEN and token == CE_TOKEN:
-
-                    add_tick("ce", ltp, now)
-
-                # -------- PE PREMIUM --------
-
-                elif PE_TOKEN and token == PE_TOKEN:
-
-                    add_tick("pe", ltp, now)
-
-                # -------- SIGNAL EVALUATION --------
-
-                data = evaluate(now)
-
-                LATEST.update(data)
-
-                await broadcast(data)
-
-    except Exception as exc:
-
-        logger.exception("Kotak feed failed")
-
-        LATEST.update(
-            status="FEED_ERROR",
-            signal="NONE",
-            message=f"{type(exc).__name__}: {str(exc)[:250]}"
-        )
-
-        await broadcast(LATEST)
+            await asyncio.sleep(RECONNECT_DELAY)
 
 
 # ---------------- FASTAPI ----------------
@@ -625,11 +698,9 @@ def health():
 async def stream(ws: WebSocket):
 
     await ws.accept()
-
     CLIENTS.add(ws)
 
     try:
-
         await ws.send_text(json.dumps(LATEST))
 
         while True:
